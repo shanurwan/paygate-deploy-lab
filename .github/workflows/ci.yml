@@ -87,4 +87,6 @@ jobs:
         run: |
           kubectl -n paygate get pods -o wide || true
           kubectl -n paygate get events --sort-by=.lastTimestamp | tail -40 || true
+          kubectl -n paygate logs deploy/moto --previous --tail=60 || kubectl -n paygate logs deploy/moto --tail=60 || true
+          kubectl -n paygate describe pod -l app=moto | sed -n '/State:/,/Events:/p' || true
           kubectl -n paygate logs -l app=gateway --tail=100 --prefix || true
