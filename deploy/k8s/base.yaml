@@ -13,6 +13,9 @@ spec:
   template:
     metadata: {labels: {app: moto}}
     spec:
+      # A Service named "moto" makes Kubernetes inject MOTO_PORT=tcp://<ip>:5000,
+      # which Moto reads as its own port number and crashes on.
+      enableServiceLinks: false
       containers:
         - name: moto
           image: motoserver/moto:5.2.5
