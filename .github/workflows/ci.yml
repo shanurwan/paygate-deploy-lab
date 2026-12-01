@@ -73,10 +73,11 @@ jobs:
     needs: go
     steps:
       - uses: actions/checkout@v5
-      - uses: helm/kind-action@v1
-        with:
-          cluster_name: paygate
-          config: deploy/kind.yaml
+      - name: install kind
+        run: |
+          curl -fsSLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          curl -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64.sha256sum             | sed 's#kind-linux-amd64#kind#' | sha256sum -c -
+          sudo install kind /usr/local/bin/kind
       - run: ./drill/up.sh
       - name: deploy drill (drain on, resilient terminals)
         run: |
