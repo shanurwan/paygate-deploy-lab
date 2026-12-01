@@ -1,0 +1,86 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+
+  terraform:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.16.4
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive infra
+      - name: validate every root
+        run: |
+          for root in infra/live/*/; do
+            terraform -chdir="$root" init -backend=false -input=false >/dev/null
+            terraform -chdir="$root" validate
+          done
+      - name: policy unit tests (PCI DSS rules fire, waivers expire)
+        run: docker run --rm -v "$PWD/infra/policy:/p" -w /p openpolicyagent/conftest:v0.62.0 verify --policy .
+
+  # Apply the whole multi-account stack to an AWS emulator, prove a second plan
+  # is empty, then run the PCI DSS gate on the real plans.
+  emulator:
+    runs-on: ubuntu-24.04
+    needs: terraform
+    steps:
+      - uses: actions/checkout@v5
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.16.4
+          terraform_wrapper: false
+      - name: apply org, shared, uat, prod to Moto and check idempotency
+        working-directory: infra
+        run: ./emulator.sh
+      - name: PCI DSS gate on every plan
+        working-directory: infra
+        run: |
+          for root in org shared workload; do
+            terraform -chdir=live/$root show -json idem.tfplan > /tmp/plan-$root.json
+            docker run --rm -v "$PWD/policy:/p" -v /tmp:/t -w /p openpolicyagent/conftest:v0.62.0 \
+              test --policy . --data waivers.json /t/plan-$root.json
+          done
+
+  # A short deploy drill on kind: roll the gateway under load and require zero
+  # duplicate charges and zero unknown outcomes (drain on, terminals that resume
+  # the same key: the combination that measured 0 and 0 on AWS).
+  drill:
+    runs-on: ubuntu-24.04
+    needs: go
+    steps:
+      - uses: actions/checkout@v5
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: paygate
+          config: deploy/kind.yaml
+      - run: ./drill/up.sh
+      - name: deploy drill (drain on, resilient terminals)
+        run: |
+          ./drill/run.sh ci-drain-on on resilient 60 90
+          python3 drill/assert.py results/raw/ci-drain-on.json
+      - if: failure()
+        run: kubectl -n paygate logs -l app=gateway --tail=100 --prefix

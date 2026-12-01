@@ -1,0 +1,63 @@
+# Build once, promote the same digest: UAT first, then production behind the
+# prod environment's required reviewers. Needs a real AWS organisation (the
+# stack in infra/); it is skipped unless the repository variable
+# AWS_DEPLOY_ENABLED is "true".
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  build:
+    if: vars.AWS_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    environment: release
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.BUILD_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - uses: docker/setup-buildx-action@v3
+      - name: build and push (immutable tag = git tag)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          push: true
+          provenance: true
+          sbom: true
+          tags: ${{ steps.ecr.outputs.registry }}/paygate/gateway:${{ github.ref_name }}
+      - id: push
+        run: echo "image=${{ steps.ecr.outputs.registry }}/paygate/gateway@${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
+      - name: fail on critical findings from the ECR scan
+        run: |
+          aws ecr wait image-scan-complete --repository-name paygate/gateway --image-id imageDigest=${{ steps.build.outputs.digest }}
+          crit=$(aws ecr describe-image-scan-findings --repository-name paygate/gateway \
+            --image-id imageDigest=${{ steps.build.outputs.digest }} \
+            --query 'imageScanFindings.findingSeverityCounts.CRITICAL' --output text)
+          [ "$crit" = "None" ] || [ "$crit" = "0" ] || { echo "::error::$crit critical vulnerabilities"; exit 1; }
+
+  uat:
+    needs: build
+    uses: ./.github/workflows/_deploy-ecs.yml
+    with:
+      environment: uat
+      image: ${{ needs.build.outputs.image }}
+
+  prod:
+    needs: [build, uat]
+    uses: ./.github/workflows/_deploy-ecs.yml
+    with:
+      environment: prod
+      image: ${{ needs.build.outputs.image }}

@@ -1,0 +1,4 @@
+{
+  "_doc": "Attributes the emulator (Moto 5.2.5) does not persist, so a second plan always shows them changing. Only these may differ; any other drift fails the check.",
+  "aws_ecs_service": ["health_check_grace_period_seconds"]
+}

@@ -1,0 +1,55 @@
+# Reusable: roll an image (by digest) onto one environment's ECS service.
+# Credentials come from GitHub OIDC; the role trusts only this repository and
+# this GitHub environment, so the environment's protection rules (required
+# reviewers for prod) gate the deploy.
+name: deploy-ecs
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      image:
+        description: repository@sha256:digest
+        type: string
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: register task definition with the new image
+        id: td
+        run: |
+          aws ecs describe-task-definition --task-definition "${{ vars.TASK_FAMILY }}" \
+            --query taskDefinition > td.json
+          jq --arg img "${{ inputs.image }}" '
+            .containerDefinitions[0].image = $img
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)
+          ' td.json > td-new.json
+          arn=$(aws ecs register-task-definition --cli-input-json file://td-new.json --query taskDefinition.taskDefinitionArn --output text)
+          echo "arn=$arn" >> "$GITHUB_OUTPUT"
+      - name: roll the service (circuit breaker rolls back on failed health checks)
+        run: |
+          aws ecs update-service --cluster "${{ vars.ECS_CLUSTER }}" --service "${{ vars.ECS_SERVICE }}" \
+            --task-definition "${{ steps.td.outputs.arn }}" >/dev/null
+          aws ecs wait services-stable --cluster "${{ vars.ECS_CLUSTER }}" --services "${{ vars.ECS_SERVICE }}"
+      - name: confirm the new revision is the one running
+        run: |
+          state=$(aws ecs describe-services --cluster "${{ vars.ECS_CLUSTER }}" --services "${{ vars.ECS_SERVICE }}" \
+            --query 'services[0].deployments[?status==`PRIMARY`]|[0].[taskDefinition,rolloutState]' --output text)
+          echo "$state"
+          case "$state" in
+            "${{ steps.td.outputs.arn }}"*COMPLETED) ;;
+            *) echo "::error::rollout did not complete on the new revision (rolled back?)"; exit 1 ;;
+          esac
