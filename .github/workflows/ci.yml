@@ -84,4 +84,7 @@ jobs:
           ./drill/run.sh ci-drain-on on resilient 60 90
           python3 drill/assert.py results/raw/ci-drain-on.json
       - if: failure()
-        run: kubectl -n paygate logs -l app=gateway --tail=100 --prefix
+        run: |
+          kubectl -n paygate get pods -o wide || true
+          kubectl -n paygate get events --sort-by=.lastTimestamp | tail -40 || true
+          kubectl -n paygate logs -l app=gateway --tail=100 --prefix || true
